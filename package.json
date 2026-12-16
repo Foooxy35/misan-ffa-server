@@ -1,0 +1,12 @@
+{
+  "name": "misan-arena-server",
+  "version": "1.0.0",
+  "description": "Misan Diep.io-Style Authoritative 20Hz WebSocket Arena Server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
