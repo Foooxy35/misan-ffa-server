@@ -54,6 +54,7 @@ wss.on("connection", (ws) => {
     lvl: 1,
     score: 0,
     kills: 0,
+    dead: false,
     wings: "wings_none",
     tagCol: "ff9868",
     lastSeen: Date.now(),
@@ -75,13 +76,20 @@ wss.on("connection", (ws) => {
         state.name = String(msg.name || state.name).slice(0, 24);
         state.cls = String(msg.cls || "WARRIOR");
         state.wings = String(msg.wings || "wings_none");
+        state.dead = false;
         if (msg.tagCol) state.tagCol = String(msg.tagCol).slice(0, 8);
         break;
+      case "dead":
+        state.dead = true;
+        state.hp = 0;
+        break;
       case "state":
+        if (state.dead) break;
         state.x = clamp(Number(msg.x) || 0, -ARENA_HALF, ARENA_HALF);
         state.y = clamp(Number(msg.y) || 0, -ARENA_HALF, ARENA_HALF);
         state.aim = Number(msg.aim) || 0;
         state.hp = Math.max(0, Number(msg.hp) || 0);
+        if (state.hp <= 0) state.dead = true;
         state.maxHp = Math.max(1, Number(msg.maxHp) || 100);
         state.lvl = clamp(Number(msg.lvl) || 1, 1, 45);
         state.score = Math.max(0, Number(msg.score) || 0);
@@ -142,10 +150,11 @@ setInterval(() => {
   const all = Array.from(players.values());
   if (all.length === 0) return;
 
-  // Build Top 10 Leaderboard every 10 ticks (0.5s)
+  // Only include alive players in leaderboard & snapshots!
+  const alive = all.filter((p) => !p.dead);
   let leaderboard = null;
   if (tickCount % 10 === 0) {
-    leaderboard = all
+    leaderboard = alive
       .slice()
       .sort((a, b) => b.score - a.score)
       .slice(0, 10)
@@ -153,9 +162,9 @@ setInterval(() => {
   }
 
   let leaderId = "";
-  if (all.length > 0) {
-    let topP = all[0];
-    for (const p of all) {
+  if (alive.length > 0) {
+    let topP = alive[0];
+    for (const p of alive) {
       if (p.score > topP.score) topP = p;
     }
     leaderId = topP.id;
@@ -164,7 +173,7 @@ setInterval(() => {
   for (const viewer of all) {
     if (viewer.ws.readyState !== 1) continue;
     const nearby = [];
-    for (const other of all) {
+    for (const other of alive) {
       if (other.id === viewer.id) continue;
       const dx = other.x - viewer.x;
       const dy = other.y - viewer.y;
