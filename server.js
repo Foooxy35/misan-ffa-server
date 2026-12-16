@@ -23,6 +23,57 @@ let worldBoss = null; // { id, tier, title, x, y, hp, maxHp, speed, dmgByPlayer,
 let nextBossAt = Date.now() + 35000; // First Global Boss 35s after server start/join!
 let bossTier = 0;
 
+// --- SERVER-SIDE AUTHORITATIVE CRYSTALS (80 GLOBAL CRYSTALS) ---
+const MAX_OUTER_CRYSTALS = 58;
+const MAX_CORE_CRYSTALS = 22;
+const CORE_RADIUS = 760;
+const worldCrystals = new Map(); // cid -> { id, x, y, tier, hp, mhp, xp, inCore }
+let nextCrystalId = 1;
+
+function spawnServerCrystal(inCore) {
+  const id = String(nextCrystalId++);
+  const ang = Math.random() * Math.PI * 2;
+  const dist = inCore ? (90 + Math.random() * (CORE_RADIUS - 90)) : (CORE_RADIUS + 140 + Math.random() * (ARENA_HALF - CORE_RADIUS - 340));
+  let tier = 0, mhp = 48, xp = 25;
+  if (inCore) {
+    tier = 2; mhp = 230; xp = 140;
+  } else if (Math.random() < 0.38) {
+    tier = 1; mhp = 105; xp = 60;
+  }
+  worldCrystals.set(id, {
+    id,
+    x: Math.round(Math.cos(ang) * dist),
+    y: Math.round(Math.sin(ang) * dist),
+    tier,
+    hp: mhp,
+    mhp,
+    xp,
+    inCore,
+  });
+}
+
+for (let i = 0; i < MAX_OUTER_CRYSTALS; i++) spawnServerCrystal(false);
+for (let j = 0; j < MAX_CORE_CRYSTALS; j++) spawnServerCrystal(true);
+
+// --- SERVER-SIDE AUTHORITATIVE GLOBAL GOLDEN RELIC CHEST ---
+let worldChest = null; // { id, x, y, hp, mhp }
+let nextChestAt = Date.now() + 25000;
+let chestCounter = 0;
+
+function spawnServerChest() {
+  chestCounter += 1;
+  const ang = Math.random() * Math.PI * 2;
+  const dist = 350 + Math.random() * 1400;
+  worldChest = {
+    id: `chest_${chestCounter}`,
+    x: Math.round(Math.cos(ang) * dist),
+    y: Math.round(Math.sin(ang) * dist),
+    hp: 360,
+    mhp: 360,
+  };
+  broadcastEvent({ t: "chest_spawn", x: worldChest.x, y: worldChest.y }, 0, 0, true);
+}
+
 function spawnGlobalBoss(aliveCount) {
   bossTier += 1;
   const ang = Math.random() * Math.PI * 2;
@@ -136,6 +187,42 @@ wss.on("connection", (ws) => {
       case "skill":
         broadcastEvent({ t: "skill", id, cls: state.cls, slot: Number(msg.slot) || 0, x: state.x, y: state.y, tx: Number(msg.tx) || state.x, ty: Number(msg.ty) || state.y }, state.x, state.y);
         break;
+      case "c_hit": {
+        if (state.dead) break;
+        const cid = String(msg.cid || "");
+        const c = worldCrystals.get(cid);
+        if (!c || c.hp <= 0) break;
+        const dmg = clamp(Number(msg.dmg) || 0, 0, 450);
+        c.hp = Math.max(0, c.hp - dmg);
+        if (c.hp <= 0) {
+          const inCore = c.inCore;
+          const xp = c.xp;
+          const cx = c.x, cy = c.y, tier = c.tier;
+          worldCrystals.delete(cid);
+          state.score += xp;
+          if (state.ws.readyState === 1) {
+            state.ws.send(JSON.stringify({ t: "c_xp", xp }));
+          }
+          broadcastEvent({ t: "c_break", x: cx, y: cy, tier }, cx, cy);
+          setTimeout(() => spawnServerCrystal(inCore), 4000);
+        }
+        break;
+      }
+      case "chest_hit": {
+        if (state.dead || !worldChest || worldChest.hp <= 0) break;
+        const dmg = clamp(Number(msg.dmg) || 0, 0, 450);
+        worldChest.hp = Math.max(0, worldChest.hp - dmg);
+        if (worldChest.hp <= 0) {
+          const cx = worldChest.x, cy = worldChest.y;
+          worldChest = null;
+          nextChestAt = Date.now() + 75000;
+          if (state.ws.readyState === 1) {
+            state.ws.send(JSON.stringify({ t: "chest_won" }));
+          }
+          broadcastEvent({ t: "chest_broken", killer: state.name, x: cx, y: cy }, 0, 0, true);
+        }
+        break;
+      }
       case "boss_hit": {
         if (!worldBoss || worldBoss.hp <= 0 || state.dead) break;
         const dmg = clamp(Number(msg.dmg) || 0, 0, 450);
@@ -239,8 +326,11 @@ setInterval(() => {
     leaderId = topP.id;
   }
 
-  // --- GLOBAL BOSS SERVER AI & SPAWN TICK (20 Hz) ---
+  // --- GLOBAL BOSS & RELIC CHEST SERVER AI & SPAWN TICK (20 Hz) ---
   const now = Date.now();
+  if (!worldChest && alive.length > 0 && now >= nextChestAt) {
+    spawnServerChest();
+  }
   if (!worldBoss && alive.length > 0 && now >= nextBossAt) {
     spawnGlobalBoss(alive.length);
   }
@@ -292,6 +382,10 @@ setInterval(() => {
     ? { id: worldBoss.id, tier: worldBoss.tier, title: worldBoss.title, x: Math.round(worldBoss.x), y: Math.round(worldBoss.y), hp: Math.round(worldBoss.hp), mhp: Math.round(worldBoss.maxHp) }
     : null;
 
+  const chestSnap = worldChest && worldChest.hp > 0
+    ? { id: worldChest.id, x: worldChest.x, y: worldChest.y, hp: Math.round(worldChest.hp), mhp: worldChest.mhp }
+    : null;
+
   for (const viewer of all) {
     if (viewer.ws.readyState !== 1) continue;
     const nearby = [];
@@ -317,7 +411,15 @@ setInterval(() => {
         });
       }
     }
-    const packet = { t: "snap", online: alive.length, peers: nearby, boss: bossSnap };
+    const nearCrystals = [];
+    for (const c of worldCrystals.values()) {
+      const dx = c.x - viewer.x;
+      const dy = c.y - viewer.y;
+      if (dx * dx + dy * dy <= INTEREST_RADIUS_SQ) {
+        nearCrystals.push({ id: c.id, x: c.x, y: c.y, tr: c.tier, hp: Math.round(c.hp), mhp: c.mhp });
+      }
+    }
+    const packet = { t: "snap", online: alive.length, peers: nearby, crystals: nearCrystals, boss: bossSnap, chest: chestSnap };
     if (leaderboard) packet.lb = leaderboard;
     viewer.ws.send(JSON.stringify(packet));
   }
