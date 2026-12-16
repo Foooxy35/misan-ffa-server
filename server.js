@@ -10,7 +10,40 @@ const INTEREST_RADIUS_SQ = 1450 * 1450;
 const ARENA_HALF = 3200;
 
 let nextId = 1;
-const players = new Map(); // id -> { ws, id, name, cls, x, y, aim, hp, maxHp, lvl, score, kills, wings, tagCol }
+const players = new Map(); // id -> { ws, id, name, cls, x, y, aim, hp, maxHp, lvl, score, kills, dead, wings, tagCol }
+
+// --- SERVER-SIDE AUTHORITATIVE GLOBAL WORLD BOSS ---
+const BOSS_TITLES = [
+  "CEHENNEM LORDI MALAKOR",
+  "KADIM ZINDAN HUKUMDARI",
+  "KIZIL ABIS TITAN",
+  "GOLGE IMPARATORU VEX",
+];
+let worldBoss = null; // { id, tier, title, x, y, hp, maxHp, speed, dmgByPlayer, atkCd }
+let nextBossAt = Date.now() + 35000; // First Global Boss 35s after server start/join!
+let bossTier = 0;
+
+function spawnGlobalBoss(aliveCount) {
+  bossTier += 1;
+  const ang = Math.random() * Math.PI * 2;
+  const dist = 120 + Math.random() * 320;
+  const maxHp = 3200 + bossTier * 1400 + Math.max(1, aliveCount) * 750;
+  const title = BOSS_TITLES[(bossTier - 1) % BOSS_TITLES.length] + ` (T${bossTier})`;
+  worldBoss = {
+    id: `boss_${bossTier}`,
+    tier: bossTier,
+    title,
+    x: Math.round(Math.cos(ang) * dist),
+    y: Math.round(Math.sin(ang) * dist),
+    hp: maxHp,
+    maxHp,
+    speed: 132 + Math.min(bossTier * 8, 40),
+    dmgByPlayer: new Map(),
+    atkCd: 0,
+  };
+  broadcastEvent({ t: "boss_spawn", title, x: worldBoss.x, y: worldBoss.y, hp: maxHp, mhp: maxHp }, 0, 0, true);
+  console.log(`[MISAN] Global Boss Spawned: ${title} (${maxHp} HP)`);
+}
 
 // HTTP Health-Check Server (mandatory for Render.com / Fly.io Free Web Service!)
 const server = http.createServer((req, res) => {
@@ -103,6 +136,42 @@ wss.on("connection", (ws) => {
       case "skill":
         broadcastEvent({ t: "skill", id, cls: state.cls, slot: Number(msg.slot) || 0, x: state.x, y: state.y, tx: Number(msg.tx) || state.x, ty: Number(msg.ty) || state.y }, state.x, state.y);
         break;
+      case "boss_hit": {
+        if (!worldBoss || worldBoss.hp <= 0 || state.dead) break;
+        const dmg = clamp(Number(msg.dmg) || 0, 0, 450);
+        if (dmg <= 0) break;
+        worldBoss.hp = Math.max(0, worldBoss.hp - dmg);
+        worldBoss.dmgByPlayer.set(id, (worldBoss.dmgByPlayer.get(id) || 0) + dmg);
+        if (worldBoss.hp <= 0) {
+          const killerBounty = 1200 + worldBoss.tier * 350;
+          state.score += killerBounty;
+          state.kills += 1;
+          const bTitle = worldBoss.title;
+          const bx = worldBoss.x;
+          const by = worldBoss.y;
+          // Reward killer + assist players who dealt >= 10% damage!
+          if (state.ws.readyState === 1) {
+            state.ws.send(JSON.stringify({ t: "bounty_award", victim: bTitle, bounty: killerBounty }));
+          }
+          for (const [pid, dealt] of worldBoss.dmgByPlayer.entries()) {
+            if (pid === id) continue;
+            if (dealt >= worldBoss.maxHp * 0.10) {
+              const helper = players.get(pid);
+              if (helper && helper.ws.readyState === 1 && !helper.dead) {
+                const assistXp = Math.round(killerBounty * 0.35);
+                helper.score += assistXp;
+                helper.ws.send(JSON.stringify({ t: "bounty_award", victim: `${bTitle} (ASIST)`, bounty: assistXp }));
+              }
+            }
+          }
+          broadcastEvent({ t: "boss_killed", killer: state.name, title: bTitle, x: bx, y: by }, 0, 0, true);
+          broadcastEvent({ t: "kill_feed", killer: state.name, victim: `[BOSS] ${bTitle}`, bounty: killerBounty }, 0, 0, true);
+          console.log(`[MISAN] Global Boss Defeated by ${state.name}!`);
+          worldBoss = null;
+          nextBossAt = Date.now() + 90000; // Next Global Boss in 90s!
+        }
+        break;
+      }
       case "pvp_hit": {
         const target = players.get(String(msg.targetId));
         if (target && target.ws.readyState === 1) {
@@ -170,6 +239,59 @@ setInterval(() => {
     leaderId = topP.id;
   }
 
+  // --- GLOBAL BOSS SERVER AI & SPAWN TICK (20 Hz) ---
+  const now = Date.now();
+  if (!worldBoss && alive.length > 0 && now >= nextBossAt) {
+    spawnGlobalBoss(alive.length);
+  }
+  if (worldBoss && worldBoss.hp > 0 && alive.length > 0) {
+    // Chase nearest alive player within arena
+    let nearest = null;
+    let bestD2 = Infinity;
+    for (const p of alive) {
+      const dx = p.x - worldBoss.x;
+      const dy = p.y - worldBoss.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        nearest = p;
+      }
+    }
+    if (nearest) {
+      const dist = Math.sqrt(bestD2);
+      if (dist > 65) {
+        const step = worldBoss.speed / TICK_HZ;
+        worldBoss.x = clamp(worldBoss.x + ((nearest.x - worldBoss.x) / dist) * step, -ARENA_HALF + 160, ARENA_HALF - 160);
+        worldBoss.y = clamp(worldBoss.y + ((nearest.y - worldBoss.y) / dist) * step, -ARENA_HALF + 160, ARENA_HALF - 160);
+      }
+      // Boss Heavy Cleave AoE every 1.15s to nearby players!
+      worldBoss.atkCd -= 1 / TICK_HZ;
+      if (dist <= 135 && worldBoss.atkCd <= 0) {
+        worldBoss.atkCd = 1.15;
+        const bossDmg = 28 + worldBoss.tier * 6;
+        for (const p of alive) {
+          const pdx = p.x - worldBoss.x;
+          const pdy = p.y - worldBoss.y;
+          const pd = Math.sqrt(pdx * pdx + pdy * pdy);
+          if (pd <= 145 && p.ws.readyState === 1) {
+            p.ws.send(JSON.stringify({
+              t: "take_dmg",
+              fromId: "",
+              fromName: worldBoss.title,
+              dmg: bossDmg,
+              dx: pd > 1 ? pdx / pd : 1,
+              dy: pd > 1 ? pdy / pd : 0,
+            }));
+          }
+        }
+      }
+    }
+  }
+
+  const bossSnap = worldBoss && worldBoss.hp > 0
+    ? { id: worldBoss.id, tier: worldBoss.tier, title: worldBoss.title, x: Math.round(worldBoss.x), y: Math.round(worldBoss.y), hp: Math.round(worldBoss.hp), mhp: Math.round(worldBoss.maxHp) }
+    : null;
+
   for (const viewer of all) {
     if (viewer.ws.readyState !== 1) continue;
     const nearby = [];
@@ -195,7 +317,7 @@ setInterval(() => {
         });
       }
     }
-    const packet = { t: "snap", online: all.length, peers: nearby };
+    const packet = { t: "snap", online: alive.length, peers: nearby, boss: bossSnap };
     if (leaderboard) packet.lb = leaderboard;
     viewer.ws.send(JSON.stringify(packet));
   }
